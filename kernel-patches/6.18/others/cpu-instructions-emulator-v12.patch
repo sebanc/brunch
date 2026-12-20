@@ -1,0 +1,1083 @@
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index fa3b616af..f2407c491 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -1758,6 +1758,28 @@ config X86_UMIP
+ 	  specific cases in protected and virtual-8086 modes. Emulated
+ 	  results are dummy.
+ 
++config X86_AVXEMU
++	bool "Emulate x86 extensions newer than Haswell (GFNI, AVX-VNNI, SHA-NI, VAES, VPCLMULQDQ)"
++	depends on X86_64
++	default y
++	help
++	  On an x86-64-v3 CPU (AVX2, FMA, BMI2; Haswell, Zen 1 or later) that
++	  lacks some of GFNI, AVX-VNNI, SHA-NI, VAES or VPCLMULQDQ, user space
++	  built for a newer CPU normally dies with SIGILL when it executes
++	  them.  This option emulates those instructions, slowly (microseconds
++	  per instruction), so such binaries run.
++
++	  Instructions the CPU has are never emulated, nothing is registered
++	  on a CPU that has all five extensions or lacks AVX2, and CPUID is
++	  not modified: software that checks CPUID keeps using its fallback
++	  code paths, which are much faster.  Any other invalid opcode still
++	  raises SIGILL.
++
++	  The code hooks the DIE_TRAP notifier chain only; it decodes
++	  user-controlled bytes in the kernel, reads user memory with
++	  copy_from_user() and changes only the task's SSE/AVX registers.
++	  It can be disabled at boot with "avxemu=0".
++
+ config CC_HAS_IBT
+ 	# GCC >= 9 and binutils >= 2.29
+ 	# Retpoline check to work around https://gcc.gnu.org/bugzilla/show_bug.cgi?id=93654
+diff --git a/arch/x86/kernel/fpu/Makefile b/arch/x86/kernel/fpu/Makefile
+index 78c562145..44d1c5454 100644
+--- a/arch/x86/kernel/fpu/Makefile
++++ b/arch/x86/kernel/fpu/Makefile
+@@ -4,3 +4,4 @@
+ #
+ 
+ obj-y				+= init.o bugs.o core.o regset.o signal.o xstate.o
++obj-$(CONFIG_X86_AVXEMU)	+= avxemu/
+diff --git a/arch/x86/kernel/fpu/avxemu/Makefile b/arch/x86/kernel/fpu/avxemu/Makefile
+new file mode 100644
+index 000000000..1d7d87f7e
+--- /dev/null
++++ b/arch/x86/kernel/fpu/avxemu/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-y += avxemu_glue.o avxemu_core.o avxemu_ops.o
+diff --git a/arch/x86/kernel/fpu/avxemu/avxemu.h b/arch/x86/kernel/fpu/avxemu/avxemu.h
+new file mode 100644
+index 000000000..c288daa8a
+--- /dev/null
++++ b/arch/x86/kernel/fpu/avxemu/avxemu.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _AVXEMU_H
++#define _AVXEMU_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/string.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++typedef uint8_t u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef int8_t s8;
++typedef int16_t s16;
++typedef int32_t s32;
++typedef int64_t s64;
++#endif
++
++/* Return values of avxemu_step()/avxemu_exec() besides the instruction length (> 0) */
++#define AVXEMU_NONE	0	/* not an instruction we emulate (or the host executes it itself) */
++#define AVXEMU_FAULT	(-1)	/* memory operand not accessible: see fault_* */
++#define AVXEMU_GP	(-2)	/* misaligned legacy SSE memory operand */
++
++/* Extensions the host CPU has natively; emulation of those is declined */
++#define AVXEMU_HAS_GFNI		(1u << 0)
++#define AVXEMU_HAS_AVXVNNI	(1u << 1)
++#define AVXEMU_HAS_SHA		(1u << 2)
++#define AVXEMU_HAS_VAES		(1u << 3)
++#define AVXEMU_HAS_VPCLMUL	(1u << 4)
++#define AVXEMU_HAS_ALL		0x1fu
++
++/* Prefix / encoding flags of a decoded instruction */
++enum {
++	P_66 = 1u << 0, P_F3 = 1u << 1, P_F2 = 1u << 2, P_W = 1u << 3,
++	P_R = 1u << 4, P_X = 1u << 5, P_B = 1u << 6, P_VEX = 1u << 7,
++	P_L = 1u << 8, P_FS = 1u << 9, P_GS = 1u << 10, P_LOCK = 1u << 11,
++	P_67 = 1u << 12,
++};
++
++enum { MAP_0F38 = 2, MAP_0F3A = 3 };
++
++struct avx_ins {
++	u32 pfx;
++	u8 map, op, vvvv, modrm, mod, reg, rm, sib, scale, idx, base;
++	bool has_sib, is_mem, rip_rel;
++	s64 disp;
++	u64 ea;
++	u8 imm;
++	u8 len;
++};
++
++struct avxemu_cpu {
++	u64 gpr[16];		/* in:  RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8..R15 */
++	u64 rip;		/* in:  address of the instruction */
++	u8 ymm[16][32];		/* in/out: vector registers */
++	u32 host_has;		/* in:  AVXEMU_HAS_* */
++	u16 dirty;		/* out: bit n set when ymm[n] was written */
++
++	/* callbacks; memory operands are only ever read */
++	int (*rd)(struct avxemu_cpu *c, u64 addr, void *dst, unsigned int n);
++	u64 (*seg_base)(struct avxemu_cpu *c, int fs);
++
++	u64 fault_addr;		/* out: AVXEMU_FAULT: failing address, and what the hardware would raise */
++	int fault_sig, fault_code;
++};
++
++/* insn: the 15 bytes at the instruction pointer plus one zero byte of padding (16 bytes) */
++int avxemu_decode(const u8 *insn, struct avx_ins *in);	/* length, 0 = not decodable */
++bool avxemu_known(const struct avx_ins *in);		/* one of the emulated instructions? */
++int avxemu_exec(struct avxemu_cpu *c, struct avx_ins *in);
++int avxemu_step(struct avxemu_cpu *c, const u8 *insn);	/* decode + exec */
++
++#endif /* _AVXEMU_H */
+diff --git a/arch/x86/kernel/fpu/avxemu/avxemu_core.c b/arch/x86/kernel/fpu/avxemu/avxemu_core.c
+new file mode 100644
+index 000000000..50dd5ea28
+--- /dev/null
++++ b/arch/x86/kernel/fpu/avxemu/avxemu_core.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Instruction decoder (legacy-SSE and VEX encodings of the 0F38/0F3A maps) and effective addresses. */
++#include "avxemu.h"
++
++int avxemu_decode(const u8 *insn, struct avx_ins *in)
++{
++	int i = 0, disp_len = 0;
++	bool has_vex = false;
++
++	memset(in, 0, sizeof(*in));
++
++	/* legacy prefixes */
++	for (; i < 14; i++) {
++		u8 b = insn[i];
++
++		if (b == 0x66) in->pfx |= P_66;
++		else if (b == 0xF3) in->pfx |= P_F3;
++		else if (b == 0xF2) in->pfx |= P_F2;
++		else if (b == 0x67) in->pfx |= P_67;
++		else if (b == 0xF0) in->pfx |= P_LOCK;
++		else if (b == 0x64) in->pfx |= P_FS;
++		else if (b == 0x65) in->pfx |= P_GS;
++		else if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26) { /* ignored in 64-bit mode */ }
++		else break;
++	}
++	if (i >= 14 || (in->pfx & P_LOCK))
++		return 0;
++
++	if (insn[i] == 0xC5 || insn[i] == 0xC4) {		/* VEX */
++		u8 v1 = insn[i + 1], v2, pp;
++
++		if (in->pfx & (P_66 | P_F2 | P_F3))		/* #UD */
++			return 0;
++		has_vex = true;
++		in->pfx |= P_VEX | ((v1 & 0x80) ? 0 : P_R);
++		if (insn[i] == 0xC5) {
++			in->map = 1;				/* 0F: nothing we emulate */
++			in->vvvv = (~v1 >> 3) & 15;
++			in->pfx |= (v1 & 4) ? P_L : 0;
++			pp = v1 & 3;
++			i += 2;
++		} else {
++			v2 = insn[i + 2];
++			in->pfx |= ((v1 & 0x40) ? 0 : P_X) | ((v1 & 0x20) ? 0 : P_B);
++			in->map = v1 & 0x1F;
++			in->pfx |= ((v2 & 0x80) ? P_W : 0) | ((v2 & 4) ? P_L : 0);
++			in->vvvv = (~v2 >> 3) & 15;
++			pp = v2 & 3;
++			i += 3;
++		}
++		if (in->map != MAP_0F38 && in->map != MAP_0F3A)
++			return 0;
++		in->pfx |= pp == 1 ? P_66 : pp == 2 ? P_F3 : pp == 3 ? P_F2 : 0;
++		in->op = insn[i++];
++	} else {
++		if ((insn[i] & 0xF0) == 0x40) {			/* REX */
++			u8 rex = insn[i++];
++
++			in->pfx |= ((rex & 8) ? P_W : 0) | ((rex & 4) ? P_R : 0) |
++				   ((rex & 2) ? P_X : 0) | ((rex & 1) ? P_B : 0);
++		}
++		if (insn[i] != 0x0F || (insn[i + 1] != 0x38 && insn[i + 1] != 0x3A))
++			return 0;
++		in->map = insn[i + 1] == 0x38 ? MAP_0F38 : MAP_0F3A;
++		in->op = insn[i + 2];
++		i += 3;
++	}
++	(void)has_vex;
++
++	if (i >= 15)
++		return 0;
++	in->modrm = insn[i++];
++	in->mod = in->modrm >> 6;
++	in->reg = ((in->modrm >> 3) & 7) | ((in->pfx & P_R) ? 8 : 0);
++	in->rm = (in->modrm & 7) | ((in->pfx & P_B) ? 8 : 0);
++
++	if (in->mod != 3) {
++		in->is_mem = true;
++		if ((in->modrm & 7) == 4) {
++			if (i >= 15)
++				return 0;
++			in->has_sib = true;
++			in->sib = insn[i++];
++			in->scale = in->sib >> 6;
++			in->idx = ((in->sib >> 3) & 7) | ((in->pfx & P_X) ? 8 : 0);
++			in->base = (in->sib & 7) | ((in->pfx & P_B) ? 8 : 0);
++			if (in->mod == 0 && (in->sib & 7) == 5)
++				disp_len = 4;
++		} else if (in->mod == 0 && (in->modrm & 7) == 5) {
++			in->rip_rel = true;
++			disp_len = 4;
++		}
++		if (in->mod == 1)
++			disp_len = 1;
++		else if (in->mod == 2)
++			disp_len = 4;
++		if (i + disp_len > 15)
++			return 0;
++		if (disp_len == 1)
++			in->disp = (s8)insn[i];
++		else if (disp_len == 4)
++			in->disp = (s32)((u32)insn[i] | ((u32)insn[i + 1] << 8) |
++					 ((u32)insn[i + 2] << 16) | ((u32)insn[i + 3] << 24));
++		i += disp_len;
++	}
++
++	if (in->map == MAP_0F3A) {				/* imm8 */
++		if (i >= 15)
++			return 0;
++		in->imm = insn[i++];
++	}
++	in->len = i;
++	return i;
++}
++
++/* What avxemu_exec() implements: GFNI, AVX-VNNI, SHA-NI, VAES (ymm), VPCLMULQDQ (ymm) */
++bool avxemu_known(const struct avx_ins *in)
++{
++	bool pp66 = (in->pfx & (P_66 | P_F2 | P_F3)) == P_66;
++	bool none = !(in->pfx & (P_66 | P_F2 | P_F3));
++	bool l = in->pfx & P_L;
++
++	if (in->pfx & P_VEX) {
++		if (!pp66)
++			return false;
++		if (in->map == MAP_0F38)
++			return (in->op == 0xCF && !(in->pfx & P_W)) ||
++			       (in->op >= 0x50 && in->op <= 0x53 && !(in->pfx & P_W)) ||
++			       (in->op >= 0xDC && in->op <= 0xDF && l);
++		return (in->op == 0xCE || in->op == 0xCF) ? !!(in->pfx & P_W) : (in->op == 0x44 && l);
++	}
++	if (in->map == MAP_0F38)
++		return (in->op >= 0xC8 && in->op <= 0xCD && none) || (in->op == 0xCF && pp66);
++	return (in->op == 0xCC && none) || ((in->op == 0xCE || in->op == 0xCF) && pp66);
++}
++
++int avxemu_exec(struct avxemu_cpu *c, struct avx_ins *in);	/* avxemu_ops.c */
++
++int avxemu_step(struct avxemu_cpu *c, const u8 *insn)
++{
++	struct avx_ins in;
++
++	if (!avxemu_decode(insn, &in) || !avxemu_known(&in))
++		return AVXEMU_NONE;
++	return avxemu_exec(c, &in);
++}
+diff --git a/arch/x86/kernel/fpu/avxemu/avxemu_glue.c b/arch/x86/kernel/fpu/avxemu/avxemu_glue.c
+new file mode 100644
+index 000000000..6c969af7b
+--- /dev/null
++++ b/arch/x86/kernel/fpu/avxemu/avxemu_glue.c
+@@ -0,0 +1,306 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Emulation of the x86 extensions newer than Haswell that an x86-64-v3 CPU may lack: GFNI,
++ * AVX-VNNI, SHA-NI, VAES and VPCLMULQDQ (256-bit forms).
++ *
++ * The only coupling with the rest of the kernel is a die notifier: do_error_trap() offers every
++ * #UD to the DIE_TRAP chain.  An instruction that is one of ours is not emulated there (that
++ * context must not sleep) but by a task_work that runs on the way back to user mode, in process
++ * context, where memory operands may fault and the FPU registers can be accessed.  The notifier
++ * returns NOTIFY_STOP, so no SIGILL is raised.
++ */
++#define pr_fmt(fmt) "avxemu: " fmt
++
++#include <linux/init.h>
++#include <linux/kdebug.h>
++#include <linux/mm.h>
++#include <linux/notifier.h>
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task_stack.h>
++#include <linux/slab.h>
++#include <linux/task_work.h>
++#include <linux/uaccess.h>
++
++#include <asm/cpufeature.h>
++#include <asm/fpu/api.h>
++#include <asm/fsgsbase.h>
++#include <asm/trapnr.h>
++
++#include "avxemu.h"
++
++/* standard-format XSAVE area: legacy region, header, YMM_Hi128 component */
++#define XS_SIZE		832
++#define XS_HDR		512
++#define XS_XMM		160
++#define XS_YMMH		576
++#define XS_SSE_AVX	6	/* XSTATE_BV / RFBM bits: SSE (1) and AVX (2) */
++
++struct avxemu_work {
++	u8 xs[XS_SIZE];		/* first: the slab alignment of 64 makes it a valid XSAVE area */
++	unsigned long ip, sp;
++	struct callback_head cb;
++};
++
++static struct kmem_cache *avxemu_cache;
++static u32 avxemu_host_has;
++static bool avxemu_off;
++
++/* ---- user memory: reads only -------------------------------------------------------- */
++
++/*
++ * The instruction would have accessed this memory from user mode, so a fault must be handled
++ * as a *user* fault.  A plain copy_from_user() fault is a kernel-mode fault, and
++ * userfaultfd(UFFD_USER_MODE_ONLY) -- how ART's concurrent-compacting GC opens its fd --
++ * refuses those, so every emulated load from the managed heap would fail.  When the copy stops
++ * short, replay the fault at the failing address with FAULT_FLAG_USER (this waits for the
++ * userfaultfd handler like any user access, and populates ordinary pages) and retry.
++ */
++static int avxemu_uaccess(struct avxemu_cpu *c, u64 addr, void *buf, unsigned int n)
++{
++	int tries;
++
++	for (tries = 0; tries < 32; tries++) {
++		unsigned long left = copy_from_user(buf, (const void __user *)(unsigned long)addr, n);
++		unsigned long fa = (unsigned long)addr + (n - left);
++		struct vm_area_struct *vma;
++		bool unlocked = false;
++		int ret;
++
++		if (!left)
++			return 0;
++		mmap_read_lock(current->mm);
++		ret = fixup_user_fault(current->mm, fa, FAULT_FLAG_USER, &unlocked);
++		if (ret) {
++			/*
++			 * What the hardware fault would have raised: no mapping or no permission is
++			 * SIGSEGV; a mapping whose fault was refused (userfaultfd in SIGBUS mode --
++			 * ART's GC resolves it in its SIGBUS handler and the instruction is simply
++			 * retried --, a truncated file, poisoned memory) is SIGBUS.
++			 */
++			vma = vma_lookup(current->mm, fa);
++			c->fault_addr = fa;
++			if (!vma) {
++				c->fault_sig = SIGSEGV;
++				c->fault_code = SEGV_MAPERR;
++			} else if (!(vma->vm_flags & VM_READ)) {
++				c->fault_sig = SIGSEGV;
++				c->fault_code = SEGV_ACCERR;
++			} else {
++				c->fault_sig = SIGBUS;
++				c->fault_code = ret == -EHWPOISON ? BUS_MCEERR_AR : BUS_ADRERR;
++			}
++		}
++		mmap_read_unlock(current->mm);
++		if (ret)
++			return -EFAULT;
++	}
++	return -EFAULT;
++}
++
++static int k_rd(struct avxemu_cpu *c, u64 addr, void *dst, unsigned int n)
++{
++	return avxemu_uaccess(c, addr, dst, n);
++}
++
++static u64 k_seg_base(struct avxemu_cpu *c, int fs)
++{
++	return fs ? x86_fsbase_read_task(current) : x86_gsbase_read_task(current);
++}
++
++/* the instruction bytes at the user IP; fewer than 15 when the next page is unreadable */
++static int avxemu_fetch(struct avxemu_cpu *c, struct pt_regs *regs, u8 *insn)
++{
++	int n = min_t(int, 15, PAGE_SIZE - (regs->ip & (PAGE_SIZE - 1)));
++
++	memset(insn, 0, 16);
++	if (avxemu_uaccess(c, regs->ip, insn, 15) == 0)
++		return 15;
++	c->fault_sig = 0;
++	return avxemu_uaccess(c, regs->ip, insn, n) ? 0 : n;
++}
++
++/* ---- vector registers: the live user state, through XSAVE / XRSTOR --------------------- */
++
++static void avxemu_fpu_read(struct avxemu_cpu *c, u8 *xs)
++{
++	u64 bv;
++	int i;
++
++	memset(xs + XS_HDR, 0, 64);	/* XSAVE only sets XSTATE_BV bits; the rest must be clean */
++	fpregs_lock_and_load();		/* user state into the registers, then keep it there */
++	asm volatile("xsave %[xs]" : [xs] "+m" (*(u8 (*)[XS_SIZE])xs) : "a" (XS_SSE_AVX), "d" (0) : "memory");
++	fpregs_unlock();
++
++	memcpy(&bv, xs + XS_HDR, 8);	/* a clear bit: the component is in its init state (zeros) */
++	for (i = 0; i < 16; i++) {
++		memset(c->ymm[i], 0, 32);
++		if (bv & 2)
++			memcpy(c->ymm[i], xs + XS_XMM + 16 * i, 16);
++		if (bv & 4)
++			memcpy(c->ymm[i] + 16, xs + XS_YMMH + 16 * i, 16);
++	}
++}
++
++static void avxemu_fpu_write(struct avxemu_cpu *c, u8 *xs)
++{
++	u64 bv = XS_SSE_AVX;
++	int i;
++
++	for (i = 0; i < 16; i++) {	/* write every register: a component is restored as a whole */
++		memcpy(xs + XS_XMM + 16 * i, c->ymm[i], 16);
++		memcpy(xs + XS_YMMH + 16 * i, c->ymm[i] + 16, 16);
++	}
++	memcpy(xs + XS_HDR, &bv, 8);
++	fpregs_lock_and_load();
++	asm volatile("xrstor %[xs]" : : [xs] "m" (*(u8 (*)[XS_SIZE])xs), "a" (XS_SSE_AVX), "d" (0) : "memory");
++	fpregs_unlock();
++}
++
++/* ---- the task_work: decode, execute, advance the IP or raise the right signal ---------- */
++
++static void avxemu_load_gprs(struct avxemu_cpu *c, const struct pt_regs *r)
++{
++	c->gpr[0] = r->ax;  c->gpr[1] = r->cx;  c->gpr[2] = r->dx;  c->gpr[3] = r->bx;
++	c->gpr[4] = r->sp;  c->gpr[5] = r->bp;  c->gpr[6] = r->si;  c->gpr[7] = r->di;
++	c->gpr[8] = r->r8;  c->gpr[9] = r->r9;  c->gpr[10] = r->r10; c->gpr[11] = r->r11;
++	c->gpr[12] = r->r12; c->gpr[13] = r->r13; c->gpr[14] = r->r14; c->gpr[15] = r->r15;
++	c->rip = r->ip;
++}
++
++static void avxemu_work_fn(struct callback_head *cb)
++{
++	struct avxemu_work *w = container_of(cb, struct avxemu_work, cb);
++	struct pt_regs *regs = task_pt_regs(current);
++	struct avxemu_cpu c = {};
++	struct avx_ins in = {};
++	u8 insn[16];
++	int len = AVXEMU_NONE;
++
++	/*
++	 * A signal frame set up before this work ran moved the IP: the instruction is simply
++	 * executed, and traps, again after sigreturn.
++	 */
++	if ((current->flags & PF_EXITING) || regs->ip != w->ip || regs->sp != w->sp)
++		goto out;
++
++	if (avxemu_fetch(&c, regs, insn) && avxemu_decode(insn, &in) && avxemu_known(&in)) {
++		avxemu_load_gprs(&c, regs);
++		c.host_has = avxemu_host_has;
++		c.rd = k_rd;
++		c.seg_base = k_seg_base;
++		avxemu_fpu_read(&c, w->xs);
++		len = avxemu_exec(&c, &in);
++	}
++
++	if (len > 0) {
++		if (c.dirty)
++			avxemu_fpu_write(&c, w->xs);
++		regs->ip += len;
++		if (regs->flags & X86_EFLAGS_TF)
++			user_single_step_report(regs);
++	} else if (len == AVXEMU_GP) {
++		force_sig(SIGSEGV);
++	} else if (len == AVXEMU_FAULT) {
++		force_sig_fault(c.fault_sig ? c.fault_sig : SIGSEGV, c.fault_sig ? c.fault_code : SEGV_MAPERR,
++				(void __user *)(unsigned long)c.fault_addr);
++	} else {
++		force_sig_fault(SIGILL, ILL_ILLOPN, (void __user *)w->ip);
++	}
++out:
++	kmem_cache_free(avxemu_cache, w);
++}
++
++/* ---- the hook: DIE_TRAP from do_error_trap(), atomic context ------------------------------- */
++
++static int avxemu_die(struct notifier_block *nb, unsigned long val, void *data)
++{
++	struct die_args *args = data;
++	struct pt_regs *regs = args->regs;
++	struct avxemu_work *w;
++	struct avx_ins in;
++	u8 insn[16] = {};
++	int n;
++
++	if (val != DIE_TRAP || args->trapnr != X86_TRAP_UD || !regs || !user_mode(regs) ||
++	    !user_64bit_mode(regs))
++		return NOTIFY_DONE;
++
++	/*
++	 * Cheap look at the instruction that cannot sleep: an ordinary SIGILL keeps its normal path.
++	 * If the bytes are not (all) readable right now the task_work decides.
++	 */
++	n = min_t(int, 15, PAGE_SIZE - (regs->ip & (PAGE_SIZE - 1)));
++	if (!copy_from_user_nofault(insn, (const void __user *)regs->ip, 15))
++		n = 15;
++	else if (copy_from_user_nofault(insn, (const void __user *)regs->ip, n))
++		n = 0;
++	if (n == 15 && (!avxemu_decode(insn, &in) || !avxemu_known(&in)))
++		return NOTIFY_DONE;
++
++	w = kmem_cache_alloc(avxemu_cache, GFP_ATOMIC);
++	if (!w)
++		return NOTIFY_DONE;
++	w->ip = regs->ip;
++	w->sp = regs->sp;
++	init_task_work(&w->cb, avxemu_work_fn);
++	if (task_work_add(current, &w->cb, TWA_RESUME)) {
++		kmem_cache_free(avxemu_cache, w);
++		return NOTIFY_DONE;
++	}
++	return NOTIFY_STOP;
++}
++
++static struct notifier_block avxemu_nb = {
++	.notifier_call = avxemu_die,
++};
++
++static int __init avxemu_setup(char *str)
++{
++	if (!strcmp(str, "0") || !strcmp(str, "off"))
++		avxemu_off = true;
++	return 1;
++}
++__setup("avxemu=", avxemu_setup);
++
++static int __init avxemu_init(void)
++{
++	static const struct { u32 bit; int feature; const char *name; } ext[] = {
++		{ AVXEMU_HAS_GFNI,	X86_FEATURE_GFNI,	"gfni" },
++		{ AVXEMU_HAS_AVXVNNI,	X86_FEATURE_AVX_VNNI,	"avx_vnni" },
++		{ AVXEMU_HAS_SHA,	X86_FEATURE_SHA_NI,	"sha_ni" },
++		{ AVXEMU_HAS_VAES,	X86_FEATURE_VAES,	"vaes" },
++		{ AVXEMU_HAS_VPCLMUL,	X86_FEATURE_VPCLMULQDQ,	"vpclmulqdq" },
++	};
++	char missing[48] = "";
++	int i;
++
++	if (avxemu_off)
++		return 0;
++	if (!cpu_feature_enabled(X86_FEATURE_AVX2) || !cpu_feature_enabled(X86_FEATURE_XSAVE)) {
++		pr_info("needs an x86-64-v3 CPU (AVX2); disabled\n");
++		return 0;
++	}
++	for (i = 0; i < ARRAY_SIZE(ext); i++) {
++		if (boot_cpu_has(ext[i].feature))
++			avxemu_host_has |= ext[i].bit;
++		else {
++			strlcat(missing, ext[i].name, sizeof(missing));
++			strlcat(missing, " ", sizeof(missing));
++		}
++	}
++	if (avxemu_host_has == AVXEMU_HAS_ALL)
++		return 0;
++
++	avxemu_cache = kmem_cache_create("avxemu_work", sizeof(struct avxemu_work), 64, 0, NULL);
++	if (!avxemu_cache)
++		return -ENOMEM;
++	if (register_die_notifier(&avxemu_nb)) {
++		kmem_cache_destroy(avxemu_cache);
++		return -EINVAL;
++	}
++	pr_info("emulating: %s(boot with avxemu=0 to disable)\n", missing);
++	return 0;
++}
++device_initcall(avxemu_init);
+diff --git a/arch/x86/kernel/fpu/avxemu/avxemu_ops.c b/arch/x86/kernel/fpu/avxemu/avxemu_ops.c
+new file mode 100644
+index 000000000..9d2ed937f
+--- /dev/null
++++ b/arch/x86/kernel/fpu/avxemu/avxemu_ops.c
+@@ -0,0 +1,481 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Execution of the instructions newer than Haswell: GFNI (legacy and VEX), AVX-VNNI, SHA-NI,
++ * and the 256-bit forms of VAES and VPCLMULQDQ.  Operands are read, never written, in memory.
++ */
++#include "avxemu.h"
++
++#ifdef __KERNEL__
++#include <linux/bitops.h>	/* rol32(), ror32() */
++#else
++static inline u32 rol32(u32 x, int n) { return (x << n) | (x >> (32 - n)); }
++static inline u32 ror32(u32 x, int n) { return (x >> n) | (x << (32 - n)); }
++#endif
++
++typedef union {
++	u8  b[32];
++	u16 w[16];
++	u32 d[8];
++	u64 q[4];
++} avx_vec;
++
++/* operand access ----------------------------------------------------------------------- */
++
++static int ea_of(struct avxemu_cpu *c, struct avx_ins *in)
++{
++	u64 base = 0, idx = 0, seg = 0;
++
++	if (!in->is_mem)
++		return 0;
++	if (in->pfx & (P_FS | P_GS)) {
++		if (!c->seg_base)
++			return AVXEMU_NONE;
++		seg = c->seg_base(c, !!(in->pfx & P_FS));
++	}
++	if (in->rip_rel) {
++		base = c->rip + in->len;
++	} else if (in->has_sib) {
++		if (!(in->mod == 0 && (in->sib & 7) == 5))
++			base = c->gpr[in->base];
++		if (in->idx != 4)
++			idx = c->gpr[in->idx] << in->scale;
++	} else {
++		base = c->gpr[in->rm];
++	}
++	in->ea = base + idx + (u64)in->disp;
++	if (in->pfx & P_67)
++		in->ea = (u32)in->ea;
++	in->ea += seg;
++	return 0;
++}
++
++static inline void vget(const struct avxemu_cpu *c, int r, avx_vec *v)
++{
++	memcpy(v->b, c->ymm[r & 15], 32);
++}
++
++/* the r/m operand: register or memory; legacy SSE memory operands must be 16-byte aligned */
++static int rm_vec(struct avxemu_cpu *c, const struct avx_ins *in, avx_vec *v, unsigned int bytes, bool align)
++{
++	memset(v->b, 0, 32);
++	if (!in->is_mem) {
++		memcpy(v->b, c->ymm[in->rm & 15], bytes);
++		return 0;
++	}
++	if (align && (in->ea & (bytes - 1)))
++		return AVXEMU_GP;
++	if (!c->rd || c->rd(c, in->ea, v->b, bytes)) {
++		if (!c->fault_sig)
++			c->fault_addr = in->ea;
++		return AVXEMU_FAULT;
++	}
++	return 0;
++}
++
++/* legacy SSE keeps bits 255:128; VEX.128 zeroes them; VEX.256 writes everything */
++static void commit(struct avxemu_cpu *c, int r, const avx_vec *v, unsigned int bytes, bool vex)
++{
++	r &= 15;
++	memcpy(c->ymm[r], v->b, bytes);
++	if (vex && bytes == 16)
++		memset(c->ymm[r] + 16, 0, 16);
++	c->dirty |= 1u << r;
++}
++
++/* GFNI: GF(2^8) with x^8 + x^4 + x^3 + x + 1 -------------------------------------------- */
++
++static u8 gf2p8_mul(u8 a, u8 b)
++{
++	u8 p = 0;
++	int i;
++
++	for (i = 0; i < 8; i++) {
++		if (b & 1)
++			p ^= a;
++		a = (a << 1) ^ ((a & 0x80) ? 0x1B : 0);
++		b >>= 1;
++	}
++	return p;
++}
++
++static u8 gf2p8_inv(u8 x)
++{
++	u8 r = 1, b = x;
++	int e = 254;
++
++	if (!x)
++		return 0;
++	while (e) {
++		if (e & 1)
++			r = gf2p8_mul(r, b);
++		b = gf2p8_mul(b, b);
++		e >>= 1;
++	}
++	return r;
++}
++
++static u8 gf2p8_affine(u64 matrix, u8 x, u8 imm)
++{
++	u8 out = 0;
++	int bit;
++
++	for (bit = 0; bit < 8; bit++) {
++		u8 p = (u8)(matrix >> (56 - 8 * bit)) & x;
++
++		p ^= p >> 4;
++		p ^= p >> 2;
++		p ^= p >> 1;
++		out |= (p & 1) << bit;
++	}
++	return out ^ imm;
++}
++
++/* SHA-NI ------------------------------------------------------------------------------- */
++
++static void sha1rnds4(avx_vec *dst, const avx_vec *src, u8 imm)
++{
++	u32 a = dst->d[3], b = dst->d[2], c = dst->d[1], d = dst->d[0], e = 0, k;
++	int i;
++
++	switch (imm & 3) {
++	case 0: k = 0x5A827999u; break;
++	case 1: k = 0x6ED9EBA1u; break;
++	case 2: k = 0x8F1BBCDCu; break;
++	default: k = 0xCA62C1D6u; break;
++	}
++	for (i = 0; i < 4; i++) {
++		u32 f, t, w = src->d[3 - i];
++
++		switch (imm & 3) {
++		case 0: f = (b & c) | ((~b) & d); break;
++		case 1: case 3: f = b ^ c ^ d; break;
++		default: f = (b & c) | (b & d) | (c & d); break;
++		}
++		t = rol32(a, 5) + f + e + k + w;
++		e = d; d = c; c = rol32(b, 30); b = a; a = t;
++	}
++	dst->d[3] = a; dst->d[2] = b; dst->d[1] = c; dst->d[0] = d;
++}
++
++static void sha256rnds2(avx_vec *dst, const avx_vec *src, const avx_vec *xmm0)
++{
++	u32 a = src->d[3], b = src->d[2], c = dst->d[3], d = dst->d[2];
++	u32 e = src->d[1], f = src->d[0], g = dst->d[1], h = dst->d[0];
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		u32 s1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
++		u32 ch = (e & f) ^ ((~e) & g);
++		u32 t1 = h + s1 + ch + xmm0->d[i];
++		u32 s0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
++		u32 maj = (a & b) ^ (a & c) ^ (b & c);
++		u32 t2 = s0 + maj;
++
++		h = g; g = f; f = e; e = d + t1;
++		d = c; c = b; b = a; a = t1 + t2;
++	}
++	dst->d[3] = a; dst->d[2] = b; dst->d[1] = e; dst->d[0] = f;
++}
++
++/* AES rounds (VAES) and carry-less multiplication (VPCLMULQDQ) -------------------------------- */
++
++static const u8 aes_sbox[256] = {
++	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
++	0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
++	0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
++	0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
++	0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
++	0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
++	0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
++	0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
++	0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
++	0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
++	0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
++	0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
++	0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
++	0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
++	0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
++	0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
++};
++static const u8 aes_inv_sbox[256] = {
++	0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
++	0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
++	0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
++	0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
++	0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
++	0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
++	0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
++	0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
++	0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
++	0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
++	0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
++	0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
++	0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
++	0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
++	0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
++	0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
++};
++
++static u8 aes_xtime(u8 a) { return (u8)((a << 1) ^ ((a & 0x80) ? 0x1b : 0)); }
++
++static u8 aes_mul(u8 a, u8 b)
++{
++	u8 r = 0;
++
++	while (b) {
++		if (b & 1)
++			r ^= a;
++		a = aes_xtime(a);
++		b >>= 1;
++	}
++	return r;
++}
++
++/* state byte 4*c + r is row r of column c (the order of an XMM register) */
++static void aes_shift_rows(u8 *s, bool inv)
++{
++	u8 t[16];
++	int c, r;
++
++	for (c = 0; c < 4; c++)
++		for (r = 0; r < 4; r++)
++			t[4 * c + r] = s[4 * ((inv ? (c - r) : (c + r)) & 3) + r];
++	memcpy(s, t, 16);
++}
++
++static void aes_sub_bytes(u8 *s, bool inv)
++{
++	int i;
++
++	for (i = 0; i < 16; i++)
++		s[i] = inv ? aes_inv_sbox[s[i]] : aes_sbox[s[i]];
++}
++
++static void aes_mix_columns(u8 *s, bool inv)
++{
++	static const u8 fwd[4] = { 2, 3, 1, 1 }, bwd[4] = { 14, 11, 13, 9 };
++	const u8 *m = inv ? bwd : fwd;
++	u8 t[16];
++	int c, r, k;
++
++	for (c = 0; c < 4; c++)
++		for (r = 0; r < 4; r++) {
++			u8 v = 0;
++
++			for (k = 0; k < 4; k++)
++				v ^= aes_mul(s[4 * c + k], m[(k - r) & 3]);
++			t[4 * c + r] = v;
++		}
++	memcpy(s, t, 16);
++}
++
++/* op: 0xDC AESENC, 0xDD AESENCLAST, 0xDE AESDEC, 0xDF AESDECLAST; dst is the state in and out */
++static void aes_op(u8 op, avx_vec *dst, const avx_vec *src)
++{
++	u8 s[16];
++
++	memcpy(s, dst->b, 16);
++	if (op == 0xDC || op == 0xDD) {
++		aes_shift_rows(s, false);
++		aes_sub_bytes(s, false);
++		if (op == 0xDC)
++			aes_mix_columns(s, false);
++	} else {
++		aes_shift_rows(s, true);
++		aes_sub_bytes(s, true);
++		if (op == 0xDE)
++			aes_mix_columns(s, true);
++	}
++	for (int i = 0; i < 16; i++)
++		dst->b[i] = s[i] ^ src->b[i];
++}
++
++static void clmul64(u64 a, u64 b, u64 *lo, u64 *hi)
++{
++	u64 l = 0, h = 0;
++	int i;
++
++	for (i = 0; i < 64; i++)
++		if ((b >> i) & 1) {
++			l ^= a << i;
++			if (i)
++				h ^= a >> (64 - i);
++		}
++	*lo = l;
++	*hi = h;
++}
++
++/* AVX-VNNI ------------------------------------------------------------------------------ */
++
++static s32 sat_s32(s64 x)
++{
++	return x > 0x7fffffffLL ? 0x7fffffff : x < -0x80000000LL ? (s32)0x80000000 : (s32)x;
++}
++
++/* VPDPBUSD(S): acc += sum of 4 u8 * s8; VPDPWSSD(S): acc += sum of 2 s16 * s16 */
++static void vnni(u8 op, avx_vec *acc, const avx_vec *a, const avx_vec *b, unsigned int bytes)
++{
++	unsigned int i, k;
++
++	for (i = 0; i < bytes / 4; i++) {
++		s64 sum = (s32)acc->d[i];
++
++		if (op == 0x50 || op == 0x51)
++			for (k = 0; k < 4; k++)
++				sum += (s32)a->b[4 * i + k] * (s32)(s8)b->b[4 * i + k];
++		else
++			sum += (s64)(s16)a->w[2 * i] * (s16)b->w[2 * i] +
++			       (s64)(s16)a->w[2 * i + 1] * (s16)b->w[2 * i + 1];
++		acc->d[i] = (op == 0x51 || op == 0x53) ? (u32)sat_s32(sum) : (u32)sum;
++	}
++}
++
++/* dispatch ------------------------------------------------------------------------------ */
++
++static int exec_legacy(struct avxemu_cpu *c, const struct avx_ins *in)
++{
++	avx_vec dst, src, res;
++	int rc, i;
++
++	if (in->map == MAP_0F38 && in->op != 0xCF) {			/* SHA-NI */
++		if (c->host_has & AVXEMU_HAS_SHA)
++			return AVXEMU_NONE;
++	} else if (in->map == MAP_0F3A && in->op == 0xCC) {
++		if (c->host_has & AVXEMU_HAS_SHA)
++			return AVXEMU_NONE;
++	} else if (c->host_has & AVXEMU_HAS_GFNI) {
++		return AVXEMU_NONE;
++	}
++
++	rc = rm_vec(c, in, &src, 16, true);
++	if (rc)
++		return rc;
++	vget(c, in->reg, &dst);
++	res = dst;
++
++	if (in->map == MAP_0F38 && in->op == 0xCF) {			/* GF2P8MULB */
++		for (i = 0; i < 16; i++)
++			res.b[i] = gf2p8_mul(dst.b[i], src.b[i]);
++	} else if (in->map == MAP_0F3A && in->op == 0xCC) {		/* SHA1RNDS4 */
++		sha1rnds4(&res, &src, in->imm);
++	} else if (in->map == MAP_0F3A) {				/* GF2P8AFFINE(INV)QB */
++		for (i = 0; i < 16; i++)
++			res.b[i] = gf2p8_affine(src.q[i >> 3], in->op == 0xCF ? gf2p8_inv(dst.b[i]) : dst.b[i],
++						in->imm);
++	} else {
++		switch (in->op) {
++		case 0xC8:						/* SHA1NEXTE */
++			res = src;
++			res.d[3] = src.d[3] + rol32(dst.d[3], 30);
++			break;
++		case 0xC9:						/* SHA1MSG1 */
++			res.d[0] = dst.d[0] ^ src.d[2];
++			res.d[1] = dst.d[1] ^ src.d[3];
++			res.d[2] = dst.d[2] ^ dst.d[0];
++			res.d[3] = dst.d[3] ^ dst.d[1];
++			break;
++		case 0xCA:						/* SHA1MSG2 */
++			res.d[3] = rol32(dst.d[3] ^ src.d[2], 1);
++			res.d[2] = rol32(dst.d[2] ^ src.d[1], 1);
++			res.d[1] = rol32(dst.d[1] ^ src.d[0], 1);
++			res.d[0] = rol32(dst.d[0] ^ res.d[3], 1);
++			break;
++		case 0xCB: {						/* SHA256RNDS2, implicit XMM0 */
++			avx_vec x0;
++
++			vget(c, 0, &x0);
++			sha256rnds2(&res, &src, &x0);
++			break;
++		}
++		case 0xCC:						/* SHA256MSG1 */
++			for (i = 0; i < 4; i++) {
++				u32 w = (i == 3) ? src.d[0] : dst.d[i + 1];
++
++				res.d[i] = dst.d[i] + (ror32(w, 7) ^ ror32(w, 18) ^ (w >> 3));
++			}
++			break;
++		default: {						/* 0xCD: SHA256MSG2 */
++			u32 w[4] = { dst.d[0], dst.d[1], dst.d[2], dst.d[3] };
++
++			w[0] += ror32(src.d[2], 17) ^ ror32(src.d[2], 19) ^ (src.d[2] >> 10);
++			w[1] += ror32(src.d[3], 17) ^ ror32(src.d[3], 19) ^ (src.d[3] >> 10);
++			w[2] += ror32(w[0], 17) ^ ror32(w[0], 19) ^ (w[0] >> 10);
++			w[3] += ror32(w[1], 17) ^ ror32(w[1], 19) ^ (w[1] >> 10);
++			for (i = 0; i < 4; i++)
++				res.d[i] = w[i];
++		}
++		}
++	}
++	commit(c, in->reg, &res, 16, false);
++	return in->len;
++}
++
++static int exec_vex(struct avxemu_cpu *c, const struct avx_ins *in)
++{
++	unsigned int bytes = (in->pfx & P_L) ? 32 : 16, lane;
++	avx_vec v1, v2, res;
++	int rc, i;
++
++	if (in->map == MAP_0F38 && in->op >= 0xDC) {
++		if (c->host_has & AVXEMU_HAS_VAES)
++			return AVXEMU_NONE;
++	} else if (in->map == MAP_0F3A && in->op == 0x44) {
++		if (c->host_has & AVXEMU_HAS_VPCLMUL)
++			return AVXEMU_NONE;
++	} else if (in->map == MAP_0F38 && in->op != 0xCF) {
++		if (c->host_has & AVXEMU_HAS_AVXVNNI)
++			return AVXEMU_NONE;
++	} else if (c->host_has & AVXEMU_HAS_GFNI) {
++		return AVXEMU_NONE;
++	}
++
++	rc = rm_vec(c, in, &v2, bytes, false);
++	if (rc)
++		return rc;
++	vget(c, in->vvvv, &v1);
++	vget(c, in->reg, &res);
++
++	if (in->map == MAP_0F3A && in->op == 0x44) {			/* VPCLMULQDQ ymm */
++		memset(res.b, 0, 32);
++		for (lane = 0; lane < 2; lane++) {
++			u64 lo, hi;
++
++			clmul64(v1.q[2 * lane + (in->imm & 1)], v2.q[2 * lane + ((in->imm >> 4) & 1)], &lo, &hi);
++			res.q[2 * lane] = lo;
++			res.q[2 * lane + 1] = hi;
++		}
++	} else if (in->map == MAP_0F3A) {				/* VGF2P8AFFINE(INV)QB */
++		memset(res.b, 0, 32);
++		for (i = 0; i < (int)bytes; i++)
++			res.b[i] = gf2p8_affine(v2.q[i >> 3], in->op == 0xCF ? gf2p8_inv(v1.b[i]) : v1.b[i],
++						in->imm);
++	} else if (in->op == 0xCF) {					/* VGF2P8MULB */
++		memset(res.b, 0, 32);
++		for (i = 0; i < (int)bytes; i++)
++			res.b[i] = gf2p8_mul(v1.b[i], v2.b[i]);
++	} else if (in->op >= 0xDC) {					/* VAESENC/ENCLAST/DEC/DECLAST ymm */
++		for (lane = 0; lane < 2; lane++) {
++			avx_vec st = {}, key = {};
++
++			memcpy(st.b, v1.b + 16 * lane, 16);
++			memcpy(key.b, v2.b + 16 * lane, 16);
++			aes_op(in->op, &st, &key);
++			memcpy(res.b + 16 * lane, st.b, 16);
++		}
++	} else {							/* VPDPBUSD, VPDPBUSDS, VPDPWSSD, VPDPWSSDS */
++		vnni(in->op, &res, &v1, &v2, bytes);
++		if (bytes == 16)
++			memset(res.b + 16, 0, 16);
++	}
++	commit(c, in->reg, &res, bytes, true);
++	return in->len;
++}
++
++int avxemu_exec(struct avxemu_cpu *c, struct avx_ins *in)
++{
++	int rc = ea_of(c, in);
++
++	if (rc)
++		return rc;
++	return (in->pfx & P_VEX) ? exec_vex(c, in) : exec_legacy(c, in);
++}

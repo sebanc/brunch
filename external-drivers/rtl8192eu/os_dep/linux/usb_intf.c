@@ -846,7 +846,7 @@ static void process_spec_devid(const struct usb_device_id *pdid)
 		/* It is used to distinguish between normal and PC-side wifi dongle/module. */
 		if ((pdid->idVendor == vid) && (pdid->idProduct == pid) && (flags & SPEC_DEV_ID_ASSIGN_IFNAME)) {
 			extern char *ifname;
-			strncpy(ifname, "wlan10", 6);
+			memcpy(ifname, "wlan10", 6);
 			/* RTW_INFO("%s()-%d: ifname=%s, vid=%04X, pid=%04X\n", __FUNCTION__, __LINE__, ifname, vid, pid); */
 		}
 #endif /* RTK_DMP_PLATFORM */
@@ -855,6 +855,8 @@ static void process_spec_devid(const struct usb_device_id *pdid)
 }
 
 #ifdef SUPPORT_HW_RFOFF_DETECTED
+int rtw_hw_suspend(_adapter *padapter);
+int rtw_hw_resume(_adapter *padapter);
 int rtw_hw_suspend(_adapter *padapter)
 {
 	struct pwrctrl_priv *pwrpriv;
@@ -1003,6 +1005,7 @@ exit:
 	return ret;
 }
 
+int rtw_resume_process(_adapter *padapter);
 int rtw_resume_process(_adapter *padapter)
 {
 	int ret;
@@ -1260,7 +1263,7 @@ extern void rtd2885_wlan_netlink_sendMsg(char *action_string, char *name);
 
 _adapter  *rtw_sw_export = NULL;
 
-_adapter *rtw_usb_primary_adapter_init(struct dvobj_priv *dvobj,
+static _adapter *rtw_usb_primary_adapter_init(struct dvobj_priv *dvobj,
 	struct usb_interface *pusb_intf)
 {
 	_adapter *padapter = NULL;

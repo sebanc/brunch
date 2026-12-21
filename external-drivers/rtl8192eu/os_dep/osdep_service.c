@@ -872,7 +872,7 @@ u32 _rtw_down_sema(_sema *sema)
 
 }
 
-inline void thread_exit(_completion *comp)
+__noreturn inline void thread_exit(_completion *comp)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0)
 	complete_and_exit(comp, 0);
@@ -1546,6 +1546,7 @@ RETURN:
 	return;
 }
 
+int rtw_change_ifname(_adapter *padapter, const char *ifname);
 int rtw_change_ifname(_adapter *padapter, const char *ifname)
 {
 	struct dvobj_priv *dvobj;
